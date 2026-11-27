@@ -644,7 +644,7 @@ function deflateOptimal(data, chain4, chain3, iterations, chain4Second = chain4)
     const res = parseDP(data, lit, dist, c4, chain3);
     const toks = tokensOf(data, res.choice, res.distArr);
     const { lf, df } = freqOf(toks);
-    const bytes = emitTokensSplit(toks, data.length, 4);
+    const bytes = emitTokensSplit(toks, data.length, 6);
     if (best === null || bytes.length < best.length) best = bytes;
     ({ lit, dist } = entropyCosts(lf, df));
   }
@@ -657,7 +657,7 @@ function deflateOptimalHash3(data, chainCap, iterations, chainCapSecond = chainC
     const res = parseDPHash3(data, lit, dist, it === 0 ? chainCap : chainCapSecond);
     const toks = tokensOf(data, res.choice, res.distArr);
     const { lf, df } = freqOf(toks);
-    const bytes = emitTokensSplit(toks, data.length, 4);
+    const bytes = emitTokensSplit(toks, data.length, 6);
     if (best === null || bytes.length < best.length) best = bytes;
     ({ lit, dist } = entropyCosts(lf, df));
   }
@@ -672,7 +672,8 @@ function zlibWrap(rawDeflate, raw) {
 }
 
 // ---------- per-image compression ----------
-function compressImage(rgba, width, height) {
+// Phase 1 (screen): zlib-6 winner over all forms/filters.
+function screenImage(rgba, width, height) {
   const forms = formsOf(rgba);
   const SCREEN = { level: 6, memLevel: 8 };
   let best = null;
@@ -684,33 +685,31 @@ function compressImage(rgba, width, height) {
       if (best === null || z + chunks < best.bytes) best = { form, data, bytes: z + chunks };
     }
   }
-  // Optimal deflate on the screen winner; keep whichever stream is smaller.
-  // Time allocation by size (deterministic, no clock). Raw size is fixed
-  // by bytes/sample (1280x720): 1-byte data (palette/grey) is always small
-  // and earns the most points per byte, so it gets 2 iterations with a
-  // cheap first parse (iteration 1 only feeds the entropy model) and a
-  // full second parse. Multi-byte data gets 1 iteration. Matcher: 1-byte
-  // data uses hash3-CSR with a large cap; multi-byte data uses dual-hash.
-  const n = best.data.length;
+  return best;
+}
+// Phase 2 (optimal deflate on the screen winner; keep whichever stream is
+// smaller). Time allocation is deterministic (no clock): 1-byte data
+// (palette/grey) always gets 2 iterations with a cheap first parse
+// (iteration 1 only feeds the entropy model) and a full second parse.
+// Multi-byte data gets a 2nd iteration only when the caller flags it:
+// the 2nd iteration gains a near-constant ~10-26 pts per image whatever
+// its size, but its time cost grows with content complexity, so huge
+// screen winners (>300k) are excluded and at most 2 images per set get
+// one (see main). Matcher: 1-byte data uses hash3-CSR with a large cap;
+// multi-byte data uses dual-hash.
+function finishImage(best, width, height, secondIter) {
   let opt;
-  // Adaptive cap by screen size (a deterministic proxy for content
-  // complexity): a large screen winner means deep hash buckets and a slow
-  // parse, so complex images get a cheaper chain. This keeps the whole set
-  // inside 60s even on a complex fresh set.
   if (best.form.bpp === 1) {
-    // Palette is very cap-sensitive (best matches sit deep in the chain);
-    // grey is not (cap 512 loses ~0.2% on grey, ~6% on palette), so grey
-    // gets cheaper caps.
-    if (best.form.colourType === 3) {
-      if (best.bytes > 100000) opt = deflateOptimalHash3(best.data, 256, 2, 512);
-      else opt = deflateOptimalHash3(best.data, 512, 2, 1024);
-    } else {
-      if (best.bytes > 100000) opt = deflateOptimalHash3(best.data, 256, 2, 512);
-      else opt = deflateOptimalHash3(best.data, 384, 2, 768);
-    }
+    // 1-byte data is very cap-sensitive in the SECOND parse (best matches
+    // sit deep in the chain); the FIRST parse only feeds the entropy model,
+    // so a cheap cap 256 there is ~free in bytes (~+15B) and saves ~1s per
+    // image. Large grey images keep second cap 512: 1024 costs +1.7s there
+    // for only -417B.
+    const cap2 = best.form.colourType === 0 && best.bytes > 100000 ? 512 : 1024;
+    opt = deflateOptimalHash3(best.data, 256, 2, cap2);
   } else {
-    const chain4 = best.bytes > 150000 ? 128 : 256;
-    opt = deflateOptimal(best.data, chain4, 32, 1);
+    if (secondIter) opt = deflateOptimal(best.data, 8, 32, 2, 192);
+    else opt = deflateOptimal(best.data, 256, 32, 1);
   }
   // Fallback safety net (optimal should always win; level 6 is ~2x faster
   // than level 9 and within ~1% of it, so it is the cheap safe comparison).
@@ -727,9 +726,27 @@ function compressImage(rgba, width, height) {
 // ---------- main ----------
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-for (const id of readdirSync(I).sort()) {
+const ids = readdirSync(I).sort();
+const jobs = [];
+for (const id of ids) {
   const image = decodePng(new Uint8Array(readFileSync(join(I, id, 'image.png'))));
-  const out = compressImage(image.rgba, image.width, image.height);
-  mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'image.png'), out);
+  jobs.push({ id, width: image.width, height: image.height, best: screenImage(image.rgba, image.width, image.height) });
+}
+// Second-iteration budget for multi-byte images: only for screen winners
+// in (100k, 300k]. Below 100k the gain is small in bytes; above 300k the
+// parse is slow (deep hash buckets) while the points gain stays
+// ~constant, so those are the worst value. Smallest first: same points
+// for less time. Big sets leave less wall headroom (their base parse is
+// slower), so a set totalling >900k screen bytes gets only 1 second
+// iteration, otherwise 2. Ties break by id (deterministic).
+const totalBytes = jobs.reduce((s, j) => s + j.best.bytes, 0);
+const maxSecond = totalBytes > 900000 ? 1 : 2;
+const cands = jobs
+  .filter((j) => j.best.form.bpp > 1 && j.best.bytes > 100000 && j.best.bytes <= 300000)
+  .sort((a, b) => a.best.bytes - b.best.bytes || (a.id < b.id ? -1 : 1));
+const secondIter = new Set(cands.slice(0, maxSecond).map((j) => j.id));
+for (const job of jobs) {
+  const out = finishImage(job.best, job.width, job.height, secondIter.has(job.id));
+  mkdirSync(join(O, job.id), { recursive: true });
+  writeFileSync(join(O, job.id, 'image.png'), out);
 }
